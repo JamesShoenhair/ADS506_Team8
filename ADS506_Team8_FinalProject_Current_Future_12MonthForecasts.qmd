@@ -1,0 +1,296 @@
+---
+title: "ADS506_Team8_FinalProject_Current_Future_Forecasts"
+format: html
+editor: visual
+---
+
+## Quarto
+
+Quarto enables you to weave together content and executable code into a finished document. To learn more about Quarto see <https://quarto.org>.
+
+## Running Code
+
+When you click the **Render** button a document will be generated that includes both content and the output of embedded code. You can embed code like this:
+
+```{r}
+
+# Import libraries
+
+library(tidyverse)
+library(tsibble)
+library(feasts)
+library(skimr)
+library(tseries)
+library(fable)
+```
+
+```{r}
+
+# Import US energy consumption data from Github
+
+raw_url <- "https://raw.githubusercontent.com/JamesShoenhair/ADS506_Team8/refs/heads/main/release_us_subnational_generation_monthly.csv"
+
+gen_raw <- read_csv(raw_url, show_col_types = FALSE)
+
+head(gen_raw, 20)
+```
+
+```{r}
+# Build the monthly emissions series (fossil + clean, US total)
+emissions_ts <- gen_raw |>
+  rename(state = `State`, date = `Date`, source = `Electricity source`,
+         emis_mt = `Emissions (MtCO2e)`) |>
+  filter(state == "US (total)", source %in% c("Fossil", "Clean")) |>
+  mutate(month = yearmonth(date)) |>
+  select(month, source, emis_mt) |>
+  as_tsibble(key = source, index = month)
+```
+
+```{r}
+
+# Modeling series: Jan 2001 to Aug 2026 (Sep 2026 excluded) (drop EDA helper columns)
+fossil_ts <- emissions_ts |> filter(source == "Fossil", month <= yearmonth("2026 Aug"))
+clean_ts  <- emissions_ts |> filter(source == "Clean",  month <= yearmonth("2026 Aug"))
+
+# Train/test split: train Jan 2001 to Aug 2025,
+# test Sep 2025 to Aug 2026 (12 months)
+
+last_month <- yearmonth("2026 Aug")
+cutoff     <- last_month - 12 
+
+fossil_train <- fossil_ts |> filter(month <= cutoff)
+clean_train  <- clean_ts  |> filter(month <= cutoff)
+
+```
+
+```{r}
+
+# Fossil: EDA showed seasonal differencing only (D = 1, d = 0)
+fossil_fit <- fossil_train |>
+  model(
+    snaive        = SNAIVE(emis_mt),
+    ets           = ETS(emis_mt),
+    arima_auto    = ARIMA(emis_mt),
+    arima_eda     = ARIMA(emis_mt ~ pdq(d = 0) + PDQ(D = 1)),
+    arima_eda_log = ARIMA(log(emis_mt) ~ pdq(d = 0) + PDQ(D = 1))
+  )
+
+# Clean: EDA showed seasonal + ordinary differencing (D = 1, d = 1)
+clean_fit <- clean_train |>
+  model(
+    snaive        = SNAIVE(emis_mt),
+    ets           = ETS(emis_mt),
+    arima_auto    = ARIMA(emis_mt),
+    arima_eda     = ARIMA(emis_mt ~ pdq(d = 1) + PDQ(D = 1)),
+    arima_eda_log = ARIMA(log(emis_mt) ~ pdq(d = 1) + PDQ(D = 1))
+  )
+
+# Inspect the selected model fit for each series
+fossil_fit |> pivot_longer(-source, names_to = "model", values_to = "spec")
+clean_fit  |> pivot_longer(-source, names_to = "model", values_to = "spec")
+
+```
+
+```{r}
+
+# Accuracy against the held-out months (accuracy() needs the full series)
+
+fossil_fc_test <- fossil_fit |> forecast(h = 12)
+clean_fc_test  <- clean_fit  |> forecast(h = 12)
+
+fossil_acc <- fossil_fc_test |> accuracy(fossil_ts) |> arrange(RMSE)
+clean_acc  <- clean_fc_test  |> accuracy(clean_ts)  |> arrange(RMSE)
+
+fossil_acc |> select(.model, RMSE, MAE, MAPE, MASE)
+clean_acc  |> select(.model, RMSE, MAE, MAPE, MASE)
+
+# Visual check of test forecasts vs actuals
+fossil_fc_test |>
+  autoplot(fossil_ts |> filter(month >= yearmonth("2020 Jan")), level = NULL) +
+  labs(title = "Fossil Emissions: Test Set Forecasts", y = "Emissions (MtCO2e)")
+
+clean_fc_test |>
+  autoplot(clean_ts |> filter(month >= yearmonth("2020 Jan")), level = NULL) +
+  labs(title = "Clean Energy Emissions: Test Set Forecasts", y = "Emissions (MtCO2e)")
+```
+
+```{r}
+
+# Choose best performing model for fossil fuels and clean energy
+
+best_fossil <- fossil_acc |> slice_min(RMSE) |> pull(.model)
+best_clean  <- clean_acc  |> slice_min(RMSE) |> pull(.model)
+
+fossil_fit |> select(source, all_of(best_fossil)) |> gg_tsresiduals()
+clean_fit  |> select(source, all_of(best_clean))  |> gg_tsresiduals()
+
+# Ljung-Box: p > 0.05 suggests residuals are white noise
+fossil_fit |> select(source, all_of(best_fossil)) |>
+  augment() |> features(.innov, ljung_box, lag = 24)
+
+clean_fit |> select(source, all_of(best_clean)) |>
+  augment() |> features(.innov, ljung_box, lag = 24)
+
+```
+
+```{r}
+
+# Best model choice.- ests_log manual for fossil fuels, ARIMA manual for clean energy  
+
+best_fossil <- "ets_manual"
+best_clean  <- "arima_manual"
+
+fossil_final <- fossil_train |>
+  model(
+    snaive        = SNAIVE(emis_mt),
+    ets           = ETS(emis_mt),
+    ets_manual    = ETS(emis_mt ~ error("A") + trend("Ad") + season("A")),
+    arima_auto    = ARIMA(emis_mt),
+    arima_eda     = ARIMA(emis_mt ~ pdq(d = 0) + PDQ(D = 1)),
+    arima_eda_log = ARIMA(log(emis_mt) ~ pdq(d = 0) + PDQ(D = 1))
+  ) |>
+  select(source, all_of(best_fossil))
+
+clean_final <- clean_train |>
+  model(
+    snaive        = SNAIVE(emis_mt),
+    ets           = ETS(emis_mt),
+    arima_auto    = ARIMA(emis_mt),
+    arima_eda     = ARIMA(emis_mt ~ pdq(d = 1) + PDQ(D = 1)),
+    arima_eda_log = ARIMA(log(emis_mt) ~ pdq(d = 1) + PDQ(D = 1)),
+    arima_manual  = ARIMA(emis_mt ~ 0 + pdq(1,1,0) + PDQ(0,1,1))
+  ) |>
+  select(source, all_of(best_clean))
+
+fossil_fc <- fossil_final |> forecast(h = 12)
+clean_fc  <- clean_final  |> forecast(h = 12)
+```
+
+```{r}
+
+# Final model test-period forecasts (Sep 2025 to Aug 2026)
+
+fossil_fc |>
+  autoplot(fossil_ts |> filter(month >= yearmonth("2018 Jan"))) +
+  labs(title = "12-Month Forecast: US Fossil Fuel Emissions",
+       subtitle = paste("Model:", best_fossil),
+       x = "Month", y = "Emissions (MtCO2e)")
+
+clean_fc |>
+  autoplot(clean_ts |> filter(month >= yearmonth("2018 Jan"))) +
+  labs(title = "12-Month Forecast: US Clean Energy Emissions",
+       subtitle = paste("Model:", best_clean),
+       x = "Month", y = "Emissions (MtCO2e)")
+
+# Point forecasts with 80% and 95% intervals
+bind_rows(fossil_fc, clean_fc) |>
+  hilo(level = c(80, 95)) |>
+  unpack_hilo(c(`80%`, `95%`)) |>
+  as_tibble() |>
+  select(source, month, .model, .mean, `80%_lower`, `80%_upper`, `95%_lower`, `95%_upper`)
+
+```
+
+```{r}
+
+# Recent history for context (2020 onward)
+history_tbl <- emissions_ts |>
+  filter(month >= yearmonth("2020 Jan"), month <= yearmonth("2026 Aug")) |>
+  as_tibble() |>
+  mutate(date = as.Date(month),
+         source = factor(source, levels = c("Fossil", "Clean")))
+
+# Forecasts with 80% and 95% prediction intervals
+fc_tbl <- bind_rows(fossil_fc, clean_fc) |>
+  hilo(level = c(80, 95)) |>
+  unpack_hilo(c(`80%`, `95%`)) |>
+  as_tibble() |>
+  mutate(date = as.Date(month),
+         source = factor(source, levels = c("Fossil", "Clean")))
+
+# Panel titles show which model won for each series
+facet_labels <- c(
+  Fossil = paste0("Fossil fuels (model: ", best_fossil, ")"),
+  Clean  = paste0("Clean energy (model: ", best_clean, ")")
+)
+
+src_cols <- c(Fossil = "#B5562B", Clean = "#2A9D8F")
+
+# Plot function: pass one or both sources
+plot_fc <- function(sources = c("Fossil", "Clean")) {
+  h  <- history_tbl |> filter(source %in% sources)
+  fc <- fc_tbl      |> filter(source %in% sources)
+  
+  ggplot() +
+    geom_line(data = h, aes(date, emis_mt, colour = source), linewidth = 0.6) +
+    geom_ribbon(data = fc, aes(date, ymin = `95%_lower`, ymax = `95%_upper`, fill = source),
+                alpha = 0.15) +
+    geom_ribbon(data = fc, aes(date, ymin = `80%_lower`, ymax = `80%_upper`, fill = source),
+                alpha = 0.30) +
+    geom_line(data = fc, aes(date, .mean, colour = source),
+              linewidth = 0.9, linetype = "dashed") +
+    geom_vline(xintercept = as.Date(cutoff), linetype = "dotted", colour = "grey40") +
+    facet_wrap(~ source, ncol = 1, scales = "free_y",
+               labeller = as_labeller(facet_labels)) +
+    scale_colour_manual(values = src_cols, guide = "none") +
+    scale_fill_manual(values = src_cols, guide = "none") +
+    scale_x_date(date_breaks = "1 year", date_labels = "%Y") +
+    labs(title = "12-Month Forecast of US Monthly Emissions",
+         subtitle = paste0("Forecast: ",
+                           format(min(fc_tbl$date), "%b %Y"), " to ",
+                           format(max(fc_tbl$date), "%b %Y"),
+                           "  |  Dashed line = forecast; shaded = 80% and 95% intervals"),
+         x = NULL, y = "Emissions (MtCO2e)") +
+    theme_minimal(base_size = 13) +
+    theme(strip.text = element_text(face = "bold", hjust = 0, size = 12),
+          panel.grid.minor = element_blank())
+}
+
+# Both series, stacked
+plot_fc()
+
+# 2025-2026 current 12-month forecast visualizations
+
+plot_fc("Fossil")
+plot_fc("Clean")
+```
+
+```{r}
+
+# Future Forecase: refit final models on all data (Jan 2001 to Aug 2026),
+# then forecast Sep 2026 to Aug 2027
+
+fossil_future <- fossil_ts |>
+  model(ets_manual = ETS(emis_mt ~ error("A") + trend("Ad") + season("A"))) |>
+  forecast(h = 12)
+
+clean_future <- clean_ts |>
+  model(arima_manual = ARIMA(emis_mt ~ 0 + pdq(1,1,0) + PDQ(0,1,1))) |>
+  forecast(h = 12)
+
+# Forecast table with 80% and 95% intervals
+bind_rows(fossil_future, clean_future) |>
+  hilo(level = c(80, 95)) |>
+  unpack_hilo(c(`80%`, `95%`)) |>
+  as_tibble() |>
+  select(source, month, .model, .mean, `80%_lower`, `80%_upper`, `95%_lower`, `95%_upper`)
+
+# Reuse plot_fc() with the future forecasts
+fc_tbl <- bind_rows(fossil_future, clean_future) |>
+  hilo(level = c(80, 95)) |>
+  unpack_hilo(c(`80%`, `95%`)) |>
+  as_tibble() |>
+  mutate(date = as.Date(month),
+         source = factor(source, levels = c("Fossil", "Clean")))
+
+cutoff <- yearmonth("2026 Aug")   # dotted line = forecast start
+
+
+# Visualizations: plot fossil fuel and clean energy future forecasts
+
+plot_fc()
+plot_fc("Fossil")
+plot_fc("Clean")
+```
+
+The `echo: false` option disables the printing of code (only output is displayed).
