@@ -25,11 +25,12 @@ Then:
      "fabletools",
      "skimr",
      "tseries",
+     "urca",
      "gt",
      "ggtime"))
    ```
-3. Save `release_us_subnational_generation_monthly.csv` in the same project working directory as `final project file name`.
-4. Run all code cells in `final project file name` from beginning to end in RStudio to reproduce the analysis (exploratory visualizations, model diagnostics, comparison tables, forecast plots, etc.).
+3. Save `release_us_subnational_generation_monthly.csv` in the same project working directory as `EDA_Modeling_Team8_FinalProject.qmd`.
+4. Run all code cells in `EDA_Modeling_Team8_FinalProject.qmd` from beginning to end in RStudio to reproduce the analysis (exploratory visualizations, model diagnostics, comparison tables, forecast plots, etc.).
 
 ## Project Introduction / Objective
 
