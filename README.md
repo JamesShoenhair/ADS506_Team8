@@ -5,7 +5,7 @@ This project is a part of the ADS-506 course in the Applied Data Science Program
 
 **Project Status: [Active]**
 
-## Installation
+## Installation and Instructions
 
 To use this project, first clone the repository on your device using the command below:
 
