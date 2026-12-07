@@ -1,0 +1,734 @@
+---
+title: "ADS-506 Team 8: Final Project"
+subtitle: "Final Project Code"
+author: "Aishwarya Kuduvalli, Brendan Robinson, James Shoenhair"
+format: pdf
+execute:
+  echo: true
+  warning: false
+  message: false   
+editor: visual
+---
+
+## File Instructions
+
+1.  Install the required R packages:
+
+    ```         
+     install.packages(c(
+         "tidyverse",
+         "tsibble",
+         "feasts",
+         "fable",
+         "fabletools",
+         "skimr",
+         "tseries",
+         "urca",
+         "gt",
+         "ggtime"))
+    ```
+
+2.  Save `release_us_subnational_generation_monthly.csv` in the same project working directory as `ADS506_Team8_FinalProject.qmd`
+
+3.  Run all code cells in `ADS506_Team8_FinalProject.qmd` from beginning to end in RStudio to reproduce the analysis (exploratory visualizations, model diagnostics, comparison tables, forecast plots, etc.).
+
+## Libraries
+
+```{r}
+library(tidyverse)
+library(tsibble)
+library(feasts)
+library(skimr)
+library(tseries)
+library(fable)
+library(urca)
+library(gt)
+```
+
+## Data Loading
+
+```{r}
+# Import US energy consumption data from Github
+raw_url <- "release_us_subnational_generation_monthly.csv"
+gen_raw <- read_csv(raw_url, show_col_types = FALSE)
+head(gen_raw)
+```
+
+## Data Cleaning and Exploratory Analysis
+
+#### **Cleaning Variable Columns**
+
+```{r}
+gen <- gen_raw |>
+  rename(
+    area             = `Area`,
+    iso3             = `ISO 3 code`,
+    state            = `State`,
+    state_code       = `State code`,
+    date             = `Date`,
+    source           = `Electricity source`,
+    is_aggregate     = `Is aggregated source`,
+    gen_twh          = `Generation (TWh)`,
+    gen_yoy_twh      = `Generation YoY change (TWh)`,
+    gen_yoy_pct      = `Generation YoY change (%)`,
+    gen_share_pct    = `Share of generation (%)`,
+    gen_share_yoy_pp = `Share of generation YoY change (% points)`,
+    emis_mt          = `Emissions (MtCO2e)`,
+    emis_yoy_mt      = `Emissions YoY change (MtCO2e)`,
+    emis_yoy_pct     = `Emissions YoY change (%)`,
+    emis_share_pct   = `Share of emissions (%)`,
+    intensity_g_kwh  = `Emissions intensity (gCO2e/kWh)`
+  ) |>
+  mutate(month = yearmonth(date)) |>
+    select(-area, -iso3)
+```
+
+#### **Selecting Data for Analysis**
+
+```{r}
+# US monthly data 
+gen_us  <- gen |> filter(state == "US (total)")
+
+# Fossil and clean emissions
+us_emissions <- gen_us |>
+  filter(source %in% c("Fossil", "Clean")) |>
+  select(month, source, emis_mt) |>
+  arrange(source, month)
+```
+
+#### **Data Quality Checks**
+
+**Checking duplicates:**
+
+```{r}
+# Duplicates
+us_emissions |> count(source, month) |> filter(n > 1)
+```
+
+**Checking missing values:**
+
+```{r}
+# Missing values per column
+gen |>
+  summarise(across(everything(), ~ sum(is.na(.x)))) |>
+  pivot_longer(everything(),
+               names_to = "Variable",
+               values_to = "Missing Values") |>
+  print(n = Inf)
+```
+
+```{r}
+# Monthly tsibble
+emissions_ts <- us_emissions |>
+  as_tsibble(key = source, index = month)
+
+# Series with missing months (clean vs. fossil)
+has_gaps(emissions_ts)
+```
+
+**Do fossil + clean emissions add up to total US emissions?**
+
+```{r}
+sumcheck <- us_emissions |>
+  group_by(month) |>
+  summarise(groupedtotal = sum(emis_mt),
+            .groups = "drop") |>
+  left_join(gen_us |>
+              filter(source == "Total generation") |>
+              select(month, actualtotal = emis_mt),
+    by = "month") |>
+  mutate(difference = groupedtotal - actualtotal)
+
+# Maximum (absolute) difference between fossil + clean and actual total emissions
+sumcheck |> summarise(max_difference_mt = max(abs(difference)))
+```
+
+#### Largest YoY % Increases in Monthly Emissions
+
+```{r}
+gen_us |>
+  filter(source %in% c("Fossil", "Clean")) |>
+  slice_max(emis_yoy_pct, n = 10) |>
+  select(month, source, emis_mt, emis_yoy_pct)
+```
+
+#### Correlations
+
+```{r}
+# Check for correlations between fossil and clean
+correlations <- us_emissions |>
+  pivot_wider(names_from = source,
+              values_from = emis_mt)
+
+correlations |>
+  select(Fossil, Clean) |>
+  cor(use = "complete.obs")
+```
+
+### Visualizations
+
+#### **Monthly Emissions**
+
+```{r}
+# Fossil fuels - Monthly emissions
+emissions_ts |>
+  filter(source == "Fossil") |>
+  autoplot(emis_mt) + labs(title = "Monthly US Emissions (MtCO2e): Fossil Fuels",
+                           subtitle = "January 2001 - August 2026",
+                           x = "Month",
+                           y = "Emissions (MtCO2e)")
+```
+
+```{r}
+# Clean energy - Monthly emissions
+emissions_ts |>
+  filter(source == "Clean") |>
+  autoplot(emis_mt) + labs(title = "Monthly US Emissions (MtCO2e): Clean Energy",
+                           subtitle = "January 2001 - August 2026",
+                           x = "Month",
+                           y = "Emissions (MtCO2e)")
+```
+
+#### **Monthly Emissions Intensity**
+
+```{r}
+# Fossil fuels - Monthly emissions intensity
+gen_us |>
+  filter(source == "Fossil") |>
+  as_tsibble(key = source, index = month) |>
+  autoplot(intensity_g_kwh) + labs(title = "Monthly US Emissions Intensity - Fossil Fuels",
+                                   subtitle = "January 2001 - August 2026",
+                                   x = "Month",
+                                   y = "Emissions intensity (gCO2e/kWh)")
+```
+
+```{r}
+# Clean energy - monthly emissions intensity
+gen_us |>
+  filter(source == "Clean") |>
+  as_tsibble(key = source, index = month) |>
+  autoplot(intensity_g_kwh) + labs(title = "Monthly US Emissions Intensity - Clean Energy",
+                                   subtitle = "January 2001 - August 2026",
+                                   x = "Month",
+                                   y = "Emissions intensity (gCO2e/kWh)")
+```
+
+#### Shares of Emissions by Energy Category
+
+```{r}
+# Includes grouping sources
+gen_us_grouped <- gen_us |> 
+  filter(is_aggregate,
+         source %in% c("Fossil", "Clean")) |>
+  arrange(source, month)
+
+gen_us_grouped |> as_tsibble(key = source, index = month) |>
+  autoplot(emis_share_pct) + labs(title = "US Share of Emissions by Energy Category",
+                                  subtitle = "January 2001 - August 2026",
+                                  x = "Month",
+                                  y = "Share of total emissions (%)",
+                                  colour = "Source")
+```
+
+#### STL Decomposition
+
+```{r}
+# Choose target series (fossil and clean)
+fossil <- emissions_ts |> filter(source == "Fossil")
+clean <- emissions_ts |> filter(source == "Clean")
+```
+
+```{r}
+# STL decomposition - fossil fuels
+fossil |> model(STL(emis_mt)) |>
+  components() |>
+  autoplot() + labs(title = "STL Decomposition - Fossil Fuels")
+```
+
+```{r}
+# STL decomposition - clean energy
+clean |> model(STL(emis_mt)) |>
+  components() |>
+  autoplot() + labs(title = "STL Decomposition - Clean Energy")
+```
+
+### Data Preparation
+
+#### Stationarity and Differencing Tests
+
+```{r}
+# Identifying stationarity and recommended seasonal differencing
+
+# Unit root tests
+emissions_ts |>
+  features(emis_mt, list(unitroot_kpss, unitroot_nsdiffs))
+
+# Checking for recommended ordinary differencing, on the two seasonally differenced series
+emissions_ts |>
+  group_by(source) |>
+  mutate(seasonal_diff = difference(emis_mt, 12)) |>
+  ungroup() |>
+  filter(!is.na(seasonal_diff)) |>
+  features(seasonal_diff, unitroot_ndiffs)
+```
+
+#### Seasonal + Ordinary Differencing
+
+```{r}
+# Clean - seasonal difference + ordinary difference
+clean <- clean |>
+  mutate(emis_diff = difference(difference(emis_mt, lag = 12), lag = 1))
+
+# Fossil - only seasonal difference
+fossil <- fossil |>
+  mutate(emis_diff = difference(emis_mt, lag = 12))
+```
+
+```{r}
+# Re-checking stationarity
+clean |> filter(!is.na(emis_diff)) |> features(emis_diff, unitroot_kpss)
+fossil |> filter(!is.na(emis_diff)) |> features(emis_diff, unitroot_kpss)
+```
+
+#### ACF and PACF Analysis
+
+```{r}
+# Differenced series, ACF & PACF values of differenced series
+clean |>
+  filter(!is.na(emis_diff)) |>
+  gg_tsdisplay(emis_diff, plot_type = "partial", lag_max = 36) +
+  labs(title = "Clean Energy Emissions - Post-Seasonal + Ordinary Differencing")
+
+fossil |>
+  filter(!is.na(emis_diff)) |>
+  gg_tsdisplay(emis_diff, plot_type = "partial", lag_max = 36) +
+  labs(title = "Fossil Fuel Emissions - Post-Seasonal Differencing")
+```
+
+## Modeling
+
+### Data Partitioning
+
+```{r}
+# Training set - Jan 2001 to Aug 2025
+train <- emissions_ts |> filter(month <= yearmonth("2025 Aug"))
+
+# Test set - Sept 2025 - Aug 2026
+test <- emissions_ts |> filter(month >= yearmonth("2025 Sep"), 
+                               month <= yearmonth("2026 Aug"))
+
+# Checking split
+train |> count(source)
+test |> count(source)
+```
+
+### Initial Models
+
+Models: TSLM, ETS, seasonal ARIMA - both automatic and manual specifications
+
+Fossil fuel model specifications:
+
+- Manual SARIMA - ARIMA(1,0,0)(0,1,1)\[12\]
+
+- Manual ETS - ETS(A,Ad,A)
+
+Clean model specifications:
+
+- Manual SARIMA - ARIMA(1,1,0)(0,1,1)\[12\]
+
+- Manual ETS - ETS(M,A,M)
+
+```{r}
+# Fossil fuel emissions - initial models
+fossilmodels <- train |>
+  filter(source == "Fossil") |>
+  model(tslm = TSLM(emis_mt ~ trend() + season()),
+        ets_manual = ETS(emis_mt ~ error("A") + trend("Ad") + season("A")),
+        ets_automatic = ETS(emis_mt),
+        arima_manual = ARIMA(emis_mt ~ pdq(1,0,0) + PDQ(0,1,1) + 0),
+        arima_automatic = ARIMA(emis_mt))
+
+# Models
+fossilmodels |>
+  pivot_longer(-source,
+               names_to = "Model",
+               values_to = "Specification")
+```
+
+```{r}
+# Clean energy emissions - initial models
+cleanmodels <- train |>
+  filter(source == "Clean") |>
+  model(tslm = TSLM(emis_mt ~ trend() + season()),
+        ets_manual = ETS(emis_mt ~ error("M") + trend("A") + season("M")),
+        ets_automatic = ETS(emis_mt),
+        arima_manual = ARIMA(emis_mt ~ pdq(1,1,0) + PDQ(0,1,1) + 0),
+        arima_automatic = ARIMA(emis_mt))
+
+# Models
+cleanmodels |>
+  pivot_longer(-source,
+               names_to = "Model",
+               values_to = "Specification")
+```
+
+#### Initial Model Forecast Accuracy
+
+```{r}
+# Fossil fuel forecasts
+fossilforecast <- fossilmodels |>
+  forecast(new_data = test |> filter(source == "Fossil"))
+
+# Clean energy forecasts
+cleanforecast <- cleanmodels |>
+  forecast(new_data = test |> filter(source == "Clean"))
+```
+
+```{r}
+# Fossil fuel forecast accuracy
+fossilmetrics <- fossilforecast |>
+  accuracy(test) |>
+  select(Model = .model, RMSE, MAE, MAPE, MPE) |>
+  arrange(RMSE)
+
+# Clean energy forecast accuracy
+cleanmetrics <- cleanforecast|>
+  accuracy(test) |>
+  select(Model = .model, RMSE, MAE, MAPE, MPE) |>
+  arrange(RMSE)
+```
+
+```{r}
+# Fossil fuel accuracy table
+fossilmetrics |>
+  gt() |>
+  tab_header(title = "Fossil Fuel Emissions – Forecast Accuracy") |>
+  fmt_number(columns = c(RMSE, MAE, MAPE, MPE), decimals = 3) |>
+  tab_options(latex.use_longtable = TRUE)
+
+# Clean energy accuracy table
+cleanmetrics |>
+  gt() |>
+  tab_header(title = "Clean Energy Emissions – Forecast Accuracy") |>
+  fmt_number(columns = c(RMSE, MAE, MAPE, MPE), decimals = 3) |>
+  tab_options(latex.use_longtable = TRUE)
+```
+
+### Residual Diagnostics 
+
+#### Residual Plots
+
+```{r}
+# Fossil fuel residuals
+fossilmodels |>
+  augment() |>
+  ggplot(aes(x = month, y = .innov)) + geom_line() +
+  facet_wrap(~.model,
+             scales = "free_y",
+             ncol = 2) +
+  labs(title = "Fossil Fuel Emissions - Residuals") + theme_minimal()
+
+# Clean energy residuals
+cleanmodels |>
+  augment() |>
+  ggplot(aes(x = month, y = .innov)) + geom_line() +
+  facet_wrap(~.model,
+             scales = "free_y",
+             ncol = 2) +
+  labs(title = "Clean Energy Emissions - Residuals") + theme_minimal()
+```
+
+#### Ljung-Box Tests
+
+Note: Using lag 24.
+
+```{r}
+# Fossil fuel Ljung-Box test
+fossilljung <- fossilmodels |>
+  augment() |>
+  group_by(.model) |>
+  features(.innov, ljung_box, lag = 24)
+
+fossilljung
+
+# Clean energy Ljung-Box test
+cleanljung <- cleanmodels |>
+  augment() |>
+  group_by(.model) |>
+  features(.innov, ljung_box, lag = 24)
+
+cleanljung
+```
+
+#### Residual ACF Plots
+
+```{r}
+# Fossil fuel residual ACF
+fossilmodels |>
+  augment() |>
+  ACF(.innov, lag_max = 36) |>
+  autoplot() +
+  facet_wrap(~.model, ncol = 2) +
+  labs(title = "Fossil Fuel Emissions - Residual ACF")
+
+# Clean energy residual ACF
+cleanmodels |>
+  augment() |>
+  ACF(.innov, lag_max = 36) |>
+  autoplot() +
+  facet_wrap(~.model, ncol = 2) +
+  labs(title = "Clean Energy Emissions - Residual ACF")
+```
+
+#### Guerrero Method
+
+```{r}
+# Guerrero test for fossil + clean
+lambda <- train |> features(emis_mt, guerrero)
+
+lambda
+```
+
+Ultimately - decided to test Box-Cox transformations with both ETS and SARIMA, and a log transformation for TSLM, on both the fossil fuel and clean energy series
+
+### All Candidate Models
+
+Note: 8 total models - 5 initial, 3 that incorporate data transformations
+
+```{r}
+# Fossil fuel emissions - all candidate models
+allfossilmodels <- train |>
+  filter(source == "Fossil") |>
+  model(tslm_linear = TSLM(emis_mt ~ trend() + season()),
+        tslm_log = TSLM(log(emis_mt) ~ trend() + season()),
+        ets_manual = ETS(emis_mt ~ error("A") + trend("Ad") + season("A")),
+        ets_automatic = ETS(emis_mt),
+        ets_boxcox = ETS(box_cox(emis_mt, 1.5442287)),
+        arima_manual = ARIMA(emis_mt ~ 0 + pdq(1,0,0) + PDQ(0,1,1)),
+        arima_automatic = ARIMA(emis_mt),
+        arima_boxcox = ARIMA(box_cox(emis_mt, 1.5442287)))
+
+allfossilmodels |>
+  pivot_longer(-source,
+               names_to = "Model",
+               values_to = "Specification")
+```
+
+```{r}
+# Clean energy emissions - all candidate models
+allcleanmodels <- train |>
+  filter(source == "Clean") |>
+  model(tslm_linear = TSLM(emis_mt ~ trend() + season()),
+        tslm_log = TSLM(log(emis_mt) ~ trend() + season()),
+        ets_manual = ETS(emis_mt ~ error("M") + trend("A") + season("M")),
+        ets_automatic = ETS(emis_mt),
+        ets_boxcox = ETS(box_cox(emis_mt, -0.8999268)),
+        arima_manual = ARIMA(emis_mt ~ 0 + pdq(1,1,0) + PDQ(0,1,1)),
+        arima_automatic = ARIMA(emis_mt),
+        arima_boxcox = ARIMA(box_cox(emis_mt, -0.8999268)))
+
+allcleanmodels |>
+  pivot_longer(-source,
+               names_to = "Model",
+               values_to = "Specification")
+```
+
+#### All Candidate Models - Forecasting Accuracy
+
+```{r}
+# Forecast fossil fuel emissions - all candidate models 
+allfossilforecasts <- allfossilmodels |>
+  forecast(new_data = test |> filter(source == "Fossil"))
+
+# Forecast clean energy emissions - all candidate models 
+allcleanforecasts <- allcleanmodels |>
+  forecast(new_data = test |> filter(source == "Clean"))
+```
+
+```{r}
+# Fossil fuel forecast accuracy - all candidate models
+allfossilmetrics <- allfossilforecasts |>
+  accuracy(test) |>
+  select(Model = .model, RMSE, MAE, MAPE, MPE) |>
+  arrange(RMSE)
+
+# Clean energy forecast accuracy - all candidate modles 
+allcleanmetrics <- allcleanforecasts |>
+  accuracy(test) |>
+  select(Model = .model, RMSE, MAE, MAPE, MPE) |>
+  arrange(RMSE) 
+```
+
+```{r}
+# Fossil fuel accuracy table - all candidate models 
+allfossilmetrics |>
+  gt() |>
+  tab_header(title = "Fossil Fuel Emissions – Forecast Accuracy") |>
+  fmt_number(columns = c(RMSE, MAE, MAPE, MPE), decimals = 3) |>
+  tab_options(latex.use_longtable = TRUE)
+  
+
+# Clean energy accuracy table - all candidate models 
+allcleanmetrics |>
+  gt() |>
+  tab_header(title = "Clean Energy Emissions – Forecast Accuracy") |>
+  fmt_number(columns = c(RMSE, MAE, MAPE, MPE), decimals = 3) |>
+  tab_options(latex.use_longtable = TRUE)
+```
+
+### Final Model Selection
+
+Using our primary evaluation metric test-set RMSE - final models:
+
+- Manual ETS - ETS(A, Ad, A) for fossil fuels –\> RMSE = approx. 5.258
+
+- Manual SARIMA - ARIMA(1,1,0)(0,1,1)\[12\] for clean energy –\> RMSE = approx. 0.151
+
+```{r}
+# Best models
+best_fossil <- "ets_manual"
+best_clean  <- "arima_manual"
+
+# Extracting these models
+fossil_final <- allfossilmodels |>
+  select(source, all_of(best_fossil))
+
+clean_final <- allcleanmodels |>
+  select(source, all_of(best_clean))
+```
+
+### 12-Month Test Forecasts 
+
+Forecast: September 2025 to August 2026
+
+```{r}
+# Test forecasts
+fossil_fc_test <- fossil_final |> forecast(h = 12)
+clean_fc_test  <- clean_final |> forecast(h = 12)
+
+# Test forecast plots
+fossil_fc_test |>
+  autoplot(fossil |> filter(month >= yearmonth("2018 Jan"))) +
+  labs(title = "12-Month Forecast: US Fossil Fuel Emissions",
+       subtitle = paste("Model:", best_fossil),
+       x = "Month", y = "Emissions (MtCO2e)")
+
+clean_fc_test |>
+  autoplot(clean |> filter(month >= yearmonth("2018 Jan"))) +
+  labs(title = "12-Month Forecast: US Clean Energy Emissions",
+       subtitle = paste("Model:", best_clean),
+       x = "Month", y = "Emissions (MtCO2e)")
+
+# Point forecasts with corresponding 80% and 95% prediction intervals
+bind_rows(fossil_fc_test, clean_fc_test) |>
+  hilo(level = c(80, 95)) |>
+  unpack_hilo(c(`80%`, `95%`)) |>
+  as_tibble() |>
+  select(source, month, .model, .mean, `80%_lower`,
+         `80%_upper`, `95%_lower`, `95%_upper`)
+```
+
+**Forecast Visualizations**
+
+```{r}
+cutoff <- yearmonth("2025 Aug")
+
+# Recent history for context (2020 onward)
+history_tbl <- emissions_ts |>
+  filter(month >= yearmonth("2020 Jan"), month <= yearmonth("2026 Aug")) |>
+  as_tibble() |>
+  mutate(date = as.Date(month),
+         source = factor(source, levels = c("Fossil", "Clean")))
+
+# Forecasts with 80% and 95% prediction intervals
+fc_tbl <- bind_rows(fossil_fc_test, clean_fc_test) |>
+  hilo(level = c(80, 95)) |>
+  unpack_hilo(c(`80%`, `95%`)) |>
+  as_tibble() |>
+  mutate(date = as.Date(month),
+         source = factor(source, levels = c("Fossil", "Clean")))
+
+# Panel titles show which model won for each series
+facet_labels <- c(
+  Fossil = paste0("Fossil fuels (model: ", best_fossil, ")"),
+  Clean  = paste0("Clean energy (model: ", best_clean, ")")
+)
+
+src_cols <- c(Fossil = "#B5562B", Clean = "#2A9D8F")
+
+# Plot function: pass one or both sources
+plot_fc <- function(sources = c("Fossil", "Clean")) {
+  h  <- history_tbl |> filter(source %in% sources)
+  fc <- fc_tbl      |> filter(source %in% sources)
+  
+  ggplot() +
+    geom_line(data = h, aes(date, emis_mt, colour = source), linewidth = 0.6) +
+    geom_ribbon(data = fc, aes(date, ymin = `95%_lower`, ymax = `95%_upper`, fill = source),
+                alpha = 0.15) +
+    geom_ribbon(data = fc, aes(date, ymin = `80%_lower`, ymax = `80%_upper`, fill = source),
+                alpha = 0.30) +
+    geom_line(data = fc, aes(date, .mean, colour = source),
+              linewidth = 0.9, linetype = "dashed") +
+    geom_vline(xintercept = as.Date(cutoff), linetype = "dotted", colour = "grey40") +
+    facet_wrap(~ source, ncol = 1, scales = "free_y",
+               labeller = as_labeller(facet_labels)) +
+    scale_colour_manual(values = src_cols, guide = "none") +
+    scale_fill_manual(values = src_cols, guide = "none") +
+    scale_x_date(date_breaks = "1 year", date_labels = "%Y") +
+    labs(title = "12-Month Forecast of US Monthly Emissions",
+         subtitle = paste0("Forecast: ",
+                           format(min(fc_tbl$date), "%b %Y"), " to ",
+                           format(max(fc_tbl$date), "%b %Y"),
+                           "\nDashed line = forecast \nShaded = 80% and 95% intervals"),
+         x = NULL, y = "Emissions (MtCO2e)") +
+    theme_minimal(base_size = 13) +
+    theme(strip.text = element_text(face = "bold", hjust = 0, size = 12),
+          panel.grid.minor = element_blank())
+}
+
+# Both series, stacked
+plot_fc()
+
+# 2025-2026 current 12-month forecast visualizations
+plot_fc("Fossil")
+plot_fc("Clean")
+```
+
+### Future Forecasts
+
+Forecast: September 2026 to August 2027
+
+```{r}
+# Future Forecase: refit final models on all data (Jan 2001 to Aug 2026),
+# Then, forecast Sep 2026 to Aug 2027
+
+fossil_future <- fossil |>
+  model(ets_manual = ETS(emis_mt ~ error("A") + trend("Ad") + season("A"))) |>
+  forecast(h = 12)
+
+clean_future <- clean |>
+  model(arima_manual = ARIMA(emis_mt ~ 0 + pdq(1,1,0) + PDQ(0,1,1))) |>
+  forecast(h = 12)
+
+# Forecast table with 80% and 95% intervals
+bind_rows(fossil_future, clean_future) |>
+  hilo(level = c(80, 95)) |>
+  unpack_hilo(c(`80%`, `95%`)) |>
+  as_tibble() |>
+  select(source, month, .model, .mean, `80%_lower`, `80%_upper`, `95%_lower`, `95%_upper`)
+
+# Reuse plot_fc() with the future forecasts
+fc_tbl <- bind_rows(fossil_future, clean_future) |>
+  hilo(level = c(80, 95)) |>
+  unpack_hilo(c(`80%`, `95%`)) |>
+  as_tibble() |>
+  mutate(date = as.Date(month),
+         source = factor(source, levels = c("Fossil", "Clean")))
+
+cutoff <- yearmonth("2026 Aug")   # dotted line = forecast start
+
+# Visualizations: plot fossil fuel and clean energy future forecasts
+plot_fc()
+plot_fc("Fossil")
+plot_fc("Clean")
+```
